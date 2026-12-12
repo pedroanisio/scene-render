@@ -3400,7 +3400,7 @@ impl Renderer {
             }
         }
         let decoded = resources::Decoded::single(w, hgt, px);
-        let t = Arc::new(resources::upload(&self.gpu.device, &self.gpu.queue, &self.bgl1, &decoded, "sky"));
+        let t = self.upload_decoded(decoded, "sky");
         self.sky_bg = Some((key, t.clone()));
         Some((t, key))
     }
@@ -3624,7 +3624,7 @@ impl Renderer {
             })
             .collect();
         let decoded = resources::Decoded::single(w, hgt, px);
-        let t = Arc::new(resources::upload(&self.gpu.device, &self.gpu.queue, &self.bgl1, &decoded, "stars"));
+        let t = self.upload_decoded(decoded, "stars");
         self.stars_bg = Some((key, t.clone()));
         Some((t, key))
     }

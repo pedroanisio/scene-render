@@ -125,3 +125,51 @@ fn images_no_longer_drawn_are_evicted_like_other_cached_pictures() {
     let (_, again) = frame(&mut r, &ev, 0.0);
     assert!(again == first);
 }
+
+/// `images` distinct 32x32 images side by side, each its own file, so none of them is the cache's answer for
+/// another.
+fn many_images(images: u32) -> sr_model::Document {
+    let mut assets = String::new();
+    let mut body = String::new();
+    for k in 0..images {
+        let img = image::RgbaImage::from_fn(32, 32, |x, y| {
+            image::Rgba([
+                ((k * 37 + x * 5) % 256) as u8,
+                ((k * 91 + y * 7) % 256) as u8,
+                ((k * 13 + x * x + y * 3) % 256) as u8,
+                255,
+            ])
+        });
+        write_fixture_png(&format!("upload-staging-{k}.png"), &img);
+        assets += &format!(r#"<image id="p{k}" src="upload-staging-{k}.png" width="32" height="32"/>"#);
+        body += &format!(r#"<layer id="l{k}" asset="p{k}" x="{}"/>"#, k * 32);
+    }
+    let xml = format!(
+        r#"<scene version="1.1"><project width="{}" height="32" fps="10" duration="2"/><assets>{assets}</assets><composition>{body}</composition></scene>"#,
+        images * 32
+    );
+    let opts = sr_model::LoadOptions { verify_assets: true, base_dir: Some(fixtures()) };
+    sr_model::load_str(&xml, &opts).unwrap_or_else(|e| panic!("{e:?}\n{xml}"))
+}
+
+#[test]
+fn image_uploads_are_submitted_in_bounded_batches_and_keep_pixels() {
+    // a frame is planned whole before it is submitted, and a queue write holds its staging until the next
+    // submission: unbounded, 256 tiles of 912x800 wait as 1.99 GB of staging beside their own textures
+    let d = many_images(8);
+    let Some((mut all, ev)) = renderer(&d, |r| r.transient_submit_bytes = u64::MAX) else { return };
+    let (_, want) = frame(&mut all, &ev, 0.0);
+    assert_eq!(all.upload_flushes(), 0, "no bound, no submission but the frame's");
+    assert!(want[0] != want[32], "the images drawn should be distinct: {:?} and {:?}", want[0], want[32]);
+
+    // a bound under one image, mip chain included, so every image goes as soon as it is written
+    let (mut r, ev) = renderer(&d, |r| r.transient_submit_bytes = 1).unwrap();
+    let (_, px) = frame(&mut r, &ev, 0.0);
+    assert!(r.upload_flushes() >= 8, "{} submissions freed the staging of 8 images", r.upload_flushes());
+    assert!(px == want, "pixels differ from the renderer that submitted everything at once");
+    // the next frame draws them from the cache and writes nothing
+    let flushes = r.upload_flushes();
+    let (_, again) = frame(&mut r, &ev, 0.0);
+    assert_eq!(r.upload_flushes(), flushes);
+    assert!(again == want);
+}
