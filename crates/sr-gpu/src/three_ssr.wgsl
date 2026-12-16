@@ -44,6 +44,10 @@ fn s_env(dir: vec3<f32>, level: f32) -> vec3<f32> {
 
 @fragment
 fn fs_ssr(i: SsrOut) -> @location(0) vec4<f32> {
+    return s_trace(i,96,6);
+}
+
+fn s_trace(i: SsrOut, steps: i32, refinements: i32) -> vec4<f32> {
     let px = vec2<i32>(i.pos.xy);
     let base = textureLoad(ssr_color, px, 0);
     let zr = textureLoad(ssr_depth, px, 0);
@@ -62,7 +66,6 @@ fn fs_ssr(i: SsrOut) -> @location(0) vec4<f32> {
     // march length: across the frame at this depth, and never behind the near plane
     var len = z * max(dims.x, dims.y) / sfr.lens.x;
     if (r.z < 0.0) { len = min(len, (sfr.post.z - p.z) / r.z * 0.99); }
-    let steps = 96;
     // the depth a step covers sets how thick a surface is taken to be
     let thick = max(abs(r.z) * len / f32(steps) * 2.0, max(z * 0.01, 1.0));
     // interleaved gradient noise shifts each pixel's samples, trading banding for fine noise
@@ -80,7 +83,7 @@ fn fs_ssr(i: SsrOut) -> @location(0) vec4<f32> {
             // bisect between the last miss and this hit
             var lo = prev;
             var hi = t;
-            for (var b = 0; b < 6; b++) {
+            for (var b = 0; b < refinements; b++) {
                 let m = 0.5 * (lo + hi);
                 let qm = p + r * len * m;
                 let smz = textureLoad(ssr_depth, vec2<i32>(s_to_px(qm)), 0).r;

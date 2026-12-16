@@ -9,6 +9,7 @@
 //! compositor's backdrop; splats are radix-sorted on the GPU and drawn back
 //! to front; blended surfaces follow, sorted back to front.
 
+pub(crate) mod cpu;
 mod sort_cache;
 
 use crate::asset_cache::{AssetCache, Charged};
@@ -1050,6 +1051,7 @@ pub struct ThreeEngine {
     /// Enables linear-work splat scattering on software adapters. Renderer sets
     /// this from the selected adapter; direct engine users can select it too.
     pub software_adapter: bool,
+    pub(crate) cpu_profile: cpu::Profile,
     repeat_smp: wgpu::Sampler,
     clamp_smp: wgpu::Sampler,
     cmp_smp: wgpu::Sampler,
@@ -1369,6 +1371,8 @@ struct Kit {
     pre_pipes: std::sync::Mutex<HashMap<PreKey, wgpu::RenderPipeline>>,
     dof_kernel: std::sync::OnceLock<wgpu::ComputePipeline>,
     software_scatter: std::sync::OnceLock<wgpu::ComputePipeline>,
+    cpu_filters: std::sync::OnceLock<cpu::Filters>,
+    cpu_planar: std::sync::OnceLock<wgpu::RenderPipeline>,
 }
 
 /// The kits of the engines alive, by device and (view-depth format, scalar format, samples).
@@ -1833,6 +1837,8 @@ impl Kit {
             pre_pipes: Default::default(),
             dof_kernel: Default::default(),
             software_scatter: Default::default(),
+            cpu_filters: Default::default(),
+            cpu_planar: Default::default(),
         }
     }
 
@@ -2149,6 +2155,7 @@ impl ThreeEngine {
             sorted_splats: Default::default(),
             sort_scratch: None,
             software_adapter: false,
+            cpu_profile: cpu::Profile::Reference,
             repeat_smp,
             clamp_smp,
             cmp_smp,
@@ -2874,6 +2881,9 @@ impl ThreeEngine {
 
         let mut stats = Stats3::default();
         let vp = scene.clip_fix * scene.cam.view_proj();
+        let adaptive = self.cpu_profile.enabled(scene);
+        let plane = self.cpu_profile.plane(scene, vp);
+        let mirror_vp = plane.map(|y| vp * cpu::mirror(y));
         // passes whose output nothing reads are left out
         #[cfg(not(test))]
         let skip_unused = true;
@@ -3160,7 +3170,12 @@ impl ThreeEngine {
             env_rot: env.map(|e| e.rotation.transpose()).unwrap_or(Mat4::IDENTITY).to_cols_array_2d(),
             sky: env.and_then(|e| e.sky.map(|s| s.uniforms()).or(e.physical)).unwrap_or([[0.0; 4]; 5]),
             aerial: aerial_uniforms,
-            shell: [scene.planet_shell.is_some() as u32 as f32, 0.0, 0.0, 0.0],
+            shell: [
+                scene.planet_shell.is_some() as u32 as f32,
+                plane.is_some() as u32 as f32,
+                plane.unwrap_or_default(),
+                0.0,
+            ],
         };
         let (slot, mut set) = self.take_set();
         let mut deformed_draws = 0;
@@ -3214,7 +3229,7 @@ impl ThreeEngine {
                 && !dr.shadow_catcher
                 && dr.opacity > 0.0
                 && shadow_mats.iter().any(|&matrix| !outside(matrix));
-            if !visible && !casts {
+            if !visible && !casts && !mirror_vp.is_some_and(|m| !outside(m)) {
                 // Keep scene indices stable for batching; no uniforms, materials,
                 // pipeline or bindings are prepared for this placeholder.
                 preps.push(Prep {
@@ -3400,9 +3415,25 @@ impl ThreeEngine {
             runs
         };
         let opaque_runs = batches(&opaque);
+        let mirror_runs = mirror_vp.map(|m| {
+            let list = preps
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| {
+                    let dr = &scene.draws[i];
+                    (p.active
+                        && p.kind == Kind::Opaque
+                        && !dr.shadow_catcher
+                        && (dr.maps[5].is_some() || dr.in_view(m)))
+                    .then_some(i)
+                })
+                .collect::<Vec<_>>();
+            batches(&list)
+        });
         let trans_runs = batches(&trans);
         let blended_runs = batches(&blended);
-        stats.draws = opaque_runs.len() + trans_runs.len() + blended_runs.len();
+        stats.draws =
+            opaque_runs.len() + trans_runs.len() + blended_runs.len() + mirror_runs.as_ref().map_or(0, Vec::len);
         set.write(&d, &q, PassSet::ORDER, bytemuck::cast_slice(&object_indices), storage, &mut buffers_made);
         stats.material_binds_created = binds_made;
         let (frame_buf, light_buf, tile_buf) =
@@ -4046,10 +4077,8 @@ impl ThreeEngine {
         // ------------------------------------------------ screen-space reflections
         let ssr_view = if let (true, Some(gn), Some(gz)) = (scene.ssr, &gb_n, &gb_z) {
             let v = pool(size, FORMAT, 1, 1, 1, "three-ssr").create_view(&Default::default());
-            let bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("three-ssr"),
-                layout: &self.bgl_ssr,
-                entries: &[
+            let bind = |layout: &wgpu::BindGroupLayout, aux: Option<&wgpu::TextureView>| {
+                let entries = [
                     wgpu::BindGroupEntry { binding: 0, resource: frame_buf.binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&resolved) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(gz) },
@@ -4057,9 +4086,71 @@ impl ThreeEngine {
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(env_view) },
                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.clamp_smp) },
                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.repeat_smp) },
-                ],
-            });
-            post_pass(enc, &self.ssr_pipe, &bind, &v, raster_stamp(&mut timer, "three-ssr"));
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(aux.unwrap_or(&self.white.view)),
+                    },
+                ];
+                let entries = &entries[..if aux.is_some() { 8 } else { 7 }];
+                d.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("three-ssr"), layout, entries })
+            };
+            if adaptive {
+                let half = size.map(|x| x.div_ceil(2));
+                let filters = self.kit.cpu_filters.get_or_init(|| cpu::Filters::new(&d));
+                let reflected = mirror_runs.as_ref().map(|runs| {
+                    let pipe = self.kit.cpu_planar.get_or_init(|| cpu::planar_pipeline(&d, &self.kit));
+                    let view = pool(half, FORMAT, 1, 1, 1, "three-planar").create_view(&Default::default());
+                    let depth = pool(half, wgpu::TextureFormat::Depth32Float, 1, 1, 1, "three-planar-z")
+                        .create_view(&Default::default());
+                    {
+                        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("three-planar"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &view,
+                                resolve_target: None,
+                                depth_slice: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                                view: &depth,
+                                depth_ops: Some(wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(0.),
+                                    store: wgpu::StoreOp::Discard,
+                                }),
+                                stencil_ops: None,
+                            }),
+                            timestamp_writes: raster_stamp(&mut timer, "three-planar"),
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        rp.set_pipeline(pipe);
+                        rp.set_bind_group(0, &fb_plain, &[]);
+                        rp.set_bind_group(2, &obj_bind, &[]);
+                        for &(i, first, count) in runs {
+                            let m = scene.draws[i].mesh.mesh();
+                            rp.set_bind_group(1, &mat_binds[&preps[i].key], &[preps[i].mat]);
+                            rp.set_vertex_buffer(
+                                0,
+                                preps[i].vbuf.as_ref().map_or(m.vbuf.slice(..), |b| b.buf.slice(..b.len)),
+                            );
+                            rp.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                            rp.draw_indexed(0..m.count, 0, first..first + count);
+                        }
+                    }
+                    view
+                });
+                let delta = pool(half, FORMAT, 1, 1, 1, "three-ssr-delta").create_view(&Default::default());
+                let trace = bind(&filters.layout, Some(reflected.as_ref().unwrap_or(&self.white.view)));
+                post_pass(enc, &filters.trace, &trace, &delta, raster_stamp(&mut timer, "three-cpu-trace"));
+                let combine = bind(&filters.layout, Some(&delta));
+                post_pass(enc, &filters.resolve, &combine, &v, raster_stamp(&mut timer, "three-cpu-resolve"));
+            } else {
+                let bind = bind(&self.bgl_ssr, None);
+                post_pass(enc, &self.ssr_pipe, &bind, &v, raster_stamp(&mut timer, "three-ssr"));
+            }
             Some(v)
         } else {
             None

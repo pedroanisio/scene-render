@@ -434,6 +434,7 @@ pub(crate) struct PhysicalSkySlot {
 pub struct Renderer {
     gpu: Gpu,
     raster_samples: u32,
+    cpu_profile: crate::three::cpu::Profile,
     raster_warning: Option<String>,
     /// The device's compositor, whose pipelines are each compiled the first time a renderer on it draws with one.
     pipelines: CompositorUse,
@@ -1363,7 +1364,10 @@ impl Renderer {
 
     /// Builds the resources for `program`; the compositor's pipelines are compiled as draws first need them.
     pub fn new(gpu: Gpu, program: &Program) -> Renderer {
-        let (raster_samples, raster_warning) = gpu.raster_samples(program.scene.project.antialias3d);
+        let cpu_profile =
+            crate::three::cpu::Profile::select(gpu.is_software(), std::env::var("SR_CPU_PROFILE").ok().as_deref());
+        let (raster_samples, raster_warning) =
+            gpu.raster_samples(cpu_profile.samples(program.scene.project.antialias3d));
         let d = &gpu.device;
         // SREP 72: the working format of every offscreen, effect pass and the frame
         let (format, precision_error) = working_format(&gpu, program.scene.project.precision);
@@ -1437,6 +1441,7 @@ impl Renderer {
         let raster = Raster::new_as(&gpu.device, format);
         Renderer {
             raster_samples,
+            cpu_profile,
             raster_warning,
             seed: program.seed,
             tokens: token_table(&program.scene),
@@ -1588,6 +1593,17 @@ impl Renderer {
     pub fn take_path_samples(&mut self) -> Option<PathCounts> {
         let counts = self.three.as_mut().map(|e| std::mem::take(&mut e.pt_samples)).unwrap_or_default();
         (!counts.is_empty()).then_some(PathCounts(counts))
+    }
+
+    /// Effective software raster policy, also part of incremental frame fingerprints.
+    pub fn cpu_profile(&self) -> &'static str {
+        use crate::three::cpu::Profile;
+        match self.cpu_profile {
+            Profile::Reference => "reference",
+            Profile::Adaptive => "adaptive",
+            Profile::Planar => "planar",
+            Profile::Fast => "fast",
+        }
     }
 
     pub fn gpu(&self) -> &Gpu {

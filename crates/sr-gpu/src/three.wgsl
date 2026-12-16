@@ -145,6 +145,10 @@ fn displaced(v: VIn) -> vec3<f32> {
 
 @vertex
 fn vs_main(v: VIn, @builtin(instance_index) instance: u32) -> VOut {
+    return mesh_vertex(v,instance);
+}
+
+fn mesh_vertex(v: VIn, instance: u32) -> VOut {
     obj = objects[object_indices[instance]];
     var o: VOut;
     o.object_index = object_indices[instance];
@@ -162,6 +166,35 @@ fn vs_main(v: VIn, @builtin(instance_index) instance: u32) -> VOut {
     o.occ_uv = select(v.uv, v.occ_uv, mat.uv.z > 0.0) * mat.uv.xy;
     o.emissive_uv = select(v.uv, v.emissive_uv, mat.uv.z > 0.0) * mat.uv.xy;
     return o;
+}
+
+// A separate mirrored, reverse-Z view. Clip geometry below the receiver and the plane itself.
+// Indirect reflections use diffuse dome, ambient and directional light, without recursive rays.
+@vertex
+fn vs_planar(v: VIn, @builtin(instance_index) instance: u32) -> VOut {
+    var o = mesh_vertex(v,instance);
+    o.clip = fr.view_proj * vec4(o.world.x,2.0*fr.shell.z-o.world.y,o.world.z,1.0);
+    return o;
+}
+
+@fragment
+fn fs_planar(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    obj = objects[i.object_index];
+    if (i.world.y >= fr.shell.z - 0.001 || (!front && mat.p1.y < 0.5)) { discard; }
+    var base = mat.base_color * i.color;
+    if ((u32(mat.aniso.w) & 1u) != 0u) {
+        base *= material_sample(base_map,i.uv,0u);
+    }
+    if (u32(mat.p1.x)==1u && base.a * mat.p0.z * obj.params.x < mat.p0.w) { discard; }
+    if (mat.p1.z > 0.5) { return vec4(base.rgb,1.0); }
+    let n = normalize(select(-i.normal,i.normal,front));
+    var light = sh_irradiance(n,1.0);
+    for (var j=0u; j<min(u32(fr.params.y),MAX_PER_TILE); j++) {
+        let li=lights[j];
+        if (li.pos.w==0.0) { light+=li.color.rgb; }
+        if (li.pos.w==1.0) { light+=li.color.rgb * max(0.0,dot(n,-li.dir.xyz))/PI; }
+    }
+    return vec4(base.rgb * light + mat.emissive.rgb * mat.emissive.w,1.0);
 }
 
 // Shadow pass: obj.spacing.w selects the light view matrix.

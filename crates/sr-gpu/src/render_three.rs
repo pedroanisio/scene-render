@@ -513,6 +513,7 @@ impl Renderer {
                 samples,
             );
             engine.software_adapter = g.is_software();
+            engine.cpu_profile = self.cpu_profile;
             engine.share_budgets(share);
             Box::new(engine)
         })

@@ -57,6 +57,11 @@ struct Cli {
     #[arg(long, global = true, env = "SR_THREADS", value_name = "N")]
     threads: Option<usize>,
 
+    /// Software raster only. Adaptive traces reflections at half size. Planar also mirrors eligible floors.
+    /// Fast also switches 3D rasterisation to one sample. Reference preserves authored quality.
+    #[arg(long, global = true, env = "SR_CPU_PROFILE", value_parser = ["reference", "adaptive", "planar", "fast"])]
+    cpu_profile: Option<String>,
+
     /// Turn on the GPU debug and validation layers (they name every object through the Vulkan loader, and are off by
     /// default: a delivery does not need them).
     /// The environment variable SR_GPU_DEBUG (any value but empty or 0) does the same; the GPU layer reads it itself.
@@ -1797,6 +1802,7 @@ fn render(
         result.insert("frames".into(), json!(frames.len()));
         result.insert("adapter".into(), json!(adapter));
         result.insert("pipelined".into(), json!(pipelined));
+        result.insert("cpu_profile".into(), json!(r.cpu_profile()));
         result.insert("median_ms".into(), json!(med));
         result.insert("fps".into(), json!(1e3 / med));
         result.insert("p95_ms".into(), json!(p95(&times)));
@@ -1866,7 +1872,7 @@ fn render(
         // written beside the outputs
         let prints = inc.changed_only.then(|| {
             let effective = quality.unwrap_or(doc.scene.project.quality).as_str();
-            let settings = format!("{effective} {bit_depth} {:?} {path_noise:?}", opts);
+            let settings = format!("{effective} {bit_depth} {:?} {path_noise:?} cpu={}", opts, r.cpu_profile());
             changes::Fingerprints::new(&text, &doc, &inputs, &settings, ev.has_simulation(), persistent)
         });
         let dir = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
@@ -2873,6 +2879,9 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(e) => return ExitCode::from(parse_failure(e, &args)),
     };
+    if let Some(profile) = &cli.cpu_profile {
+        std::env::set_var("SR_CPU_PROFILE", profile);
+    }
     if cli.debug_gpu {
         std::env::set_var("SR_GPU_DEBUG", "1");
     }
