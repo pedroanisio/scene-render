@@ -630,9 +630,16 @@ pub struct Renderer {
     /// Most bytes of vector raster targets kept across frames; `None` keeps two frames' worth. Targets beyond it are
     /// transient: rasterised just before the draw that reads them, into a pooled texture released after it.
     pub vector_cache_budget: Option<u64>,
-    /// Transient GPU memory (raster buffers, released raster targets) recorded since the last submission above which the
-    /// frame submits and waits mid-way, so that memory is freed before the rest of the frame is recorded.
+    /// Transient GPU memory above which the renderer submits and waits rather than record more, so that memory is
+    /// freed first: raster buffers and released raster targets recorded since the last submission, mid-frame, and
+    /// the staging of the decoded pictures written to the queue while a frame is planned, which otherwise stays
+    /// beside every texture it filled until the frame itself is submitted.
     pub transient_submit_bytes: u64,
+    /// Bytes of decoded pictures written to the queue since the last submission the renderer knows of (a submission
+    /// an engine made on its own may have taken them, so this may overcount and only submit sooner), and the
+    /// submissions made to keep them within `transient_submit_bytes`.
+    pending_upload_bytes: u64,
+    upload_flush_count: usize,
     /// Record the first draw into a cleared target as a texture copy when it would write each texel unchanged
     /// (see `RenderStats::texel_copies`); `false` always draws it.
     pub texel_copy: bool,
@@ -1558,6 +1565,8 @@ impl Renderer {
             frame_bytes: 0,
             vector_cache_budget: None,
             transient_submit_bytes: TRANSIENT_SUBMIT_BYTES,
+            pending_upload_bytes: 0,
+            upload_flush_count: 0,
             texel_copy: true,
         }
     }
@@ -1681,10 +1690,44 @@ impl Renderer {
                 if let Some(note) = &d.note {
                     self.image_notes.insert(path.to_path_buf(), note.clone());
                 }
-                Some(Arc::new(resources::upload(&self.gpu.device, &self.gpu.queue, &self.bgl1, &d, "image")))
+                Some(self.upload_decoded(d, "image"))
             }
             Err(_) => None,
         }
+    }
+
+    /// Uploads a decoded picture, keeping the staging of the pictures written since the last submission within
+    /// `transient_submit_bytes`. A queue write only begins at the next submission and wgpu holds its staging until
+    /// then, and a frame is planned whole before it is submitted, so a frame of many images otherwise holds a
+    /// second copy of every one of them, mip chains included, beside the textures themselves. What is waiting goes
+    /// first when this picture would take it over the bound, and a picture over the bound on its own goes as soon
+    /// as it is written, so what waits is at most the bound or the largest picture, whichever is more.
+    fn upload_decoded(&mut self, d: resources::Decoded, label: &str) -> Arc<Tex> {
+        let bytes = resources::upload_bytes(&d);
+        let over = self.pending_upload_bytes.saturating_add(bytes) > self.transient_submit_bytes;
+        if self.pending_upload_bytes > 0 && over {
+            self.flush_uploads();
+        }
+        let t = Arc::new(resources::upload(&self.gpu.device, &self.gpu.queue, &self.bgl1, &d, label));
+        // the f32 picture is gone before the wait below, not held through it
+        drop(d);
+        self.pending_upload_bytes = self.pending_upload_bytes.saturating_add(bytes);
+        if self.pending_upload_bytes > self.transient_submit_bytes {
+            self.flush_uploads();
+        }
+        t
+    }
+
+    /// Submits nothing but the queue writes waiting, and waits for them, so their staging is freed. No recorded
+    /// work goes with them and no engine is told the queue took its passes: every queue write issued before an
+    /// encoder is submitted lands before that encoder's first command, whichever submissions came between, so the
+    /// writes around a recorded encoder (`pre` included) land where they landed without this one, and the buffers
+    /// and plane textures such an encoder reads are handed out again only once `submitted` says the queue took it.
+    fn flush_uploads(&mut self) {
+        let submitted = crate::gpu::submit(&self.gpu.queue, []);
+        self.gpu.wait_for(submitted);
+        self.pending_upload_bytes = 0;
+        self.upload_flush_count += 1;
     }
 
     /// Frame number `k` (counted from the first, in steps) of an image sequence, as its `missingFrame` policy gives it: `who` names
@@ -1774,7 +1817,7 @@ impl Renderer {
                     })
                     .collect();
                 let d = resources::Decoded::mipmapped(img.width, img.height, px);
-                let t = Arc::new(resources::upload(&self.gpu.device, &self.gpu.queue, &self.bgl1, &d, "simulation"));
+                let t = self.upload_decoded(d, "simulation");
                 self.sim_textures.insert(n.id.clone(), (img.key, t.clone()));
                 t
             }
@@ -1844,7 +1887,7 @@ impl Renderer {
                     })
                     .collect();
                 let d = resources::Decoded::mipmapped(r.cols as u32, r.rows as u32, px);
-                let t = Arc::new(resources::upload(&self.gpu.device, &self.gpu.queue, &self.bgl1, &d, "field raster"));
+                let t = self.upload_decoded(d, "field raster");
                 self.sim_textures.insert(n.id.clone(), (key, t.clone()));
                 t
             }
@@ -1969,7 +2012,7 @@ impl Renderer {
                     })
                     .collect();
                 let d = resources::Decoded::mipmapped(job.width, job.height, px);
-                let t = Arc::new(resources::upload(&self.gpu.device, &self.gpu.queue, &self.bgl1, &d, "compute"));
+                let t = self.upload_decoded(d, "compute");
                 self.compute_textures.insert(n.id.clone(), (key, t.clone()));
                 t
             }
@@ -2006,7 +2049,7 @@ impl Renderer {
             return t.clone();
         }
         let d = resources::Decoded::single(1, 1, vec![rgba]);
-        let t = Arc::new(resources::upload(&self.gpu.device, &self.gpu.queue, &self.bgl1, &d, "solid"));
+        let t = self.upload_decoded(d, "solid");
         self.images.insert(key, Some(t.clone()));
         t
     }
@@ -2555,7 +2598,7 @@ impl Renderer {
             })
             .collect();
         let d = resources::Decoded::single(w, hgt, px);
-        let t = Arc::new(resources::upload(&self.gpu.device, &self.gpu.queue, &self.bgl1, &d, "fractal"));
+        let t = self.upload_decoded(d, "fractal");
         self.fractals.insert(hash, t.clone());
         Some(t)
     }
@@ -4081,7 +4124,7 @@ impl Renderer {
         }
         let t = resources::decode_image_bytes(&b.png, &self.working, self.max_texture)
             .ok()
-            .map(|d| Arc::new(resources::upload(&self.gpu.device, &self.gpu.queue, &self.bgl1, &d, "glyph")));
+            .map(|d| self.upload_decoded(d, "glyph"));
         self.glyph_tex.insert(b.key, t.clone());
         t
     }
@@ -4633,6 +4676,12 @@ impl Renderer {
     /// Offscreen textures held for reuse between frames.
     pub fn pooled_textures(&self) -> usize {
         self.pool.held()
+    }
+
+    /// Submissions made only to free the staging of decoded pictures once it passed `transient_submit_bytes`,
+    /// since the renderer was made.
+    pub fn upload_flushes(&self) -> usize {
+        self.upload_flush_count
     }
 
     /// Decoded pictures held for reuse: images, sequence and video frames, glyph and tile bitmaps.
@@ -5213,8 +5262,9 @@ impl Renderer {
     }
 
     /// Tells the engines the queue took the passes recorded so far (after every submit), so the buffers those
-    /// passes wrote serve the next ones.
+    /// passes wrote serve the next ones. The decoded pictures written before that submission went with it.
     fn submitted(&mut self) {
+        self.pending_upload_bytes = 0;
         if let Some(three) = self.three.as_mut() {
             three.submitted();
         }

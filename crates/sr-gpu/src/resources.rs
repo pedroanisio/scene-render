@@ -465,6 +465,23 @@ fn each_level(d: &Decoded, mut f: impl FnMut(u32, u32, u32, &[[f32; 4]])) {
     }
 }
 
+/// The bytes [`upload`] writes to the queue for `d`: every level it holds and, for a mipmapped image, every level
+/// of the chain below the last of them, at the f16 texel of [`FORMAT`]. The staging wgpu keeps those writes in
+/// until the next submission may pad each row, so it is at least this much.
+pub fn upload_bytes(d: &Decoded) -> u64 {
+    let level = |w: u32, h: u32| w as u64 * h as u64 * texel_bytes(FORMAT) as u64;
+    let mut bytes: u64 = d.levels.iter().map(|(w, h, _)| level(*w, *h)).sum();
+    if let Some((w, h, _)) = d.levels.last().filter(|_| d.mipmapped) {
+        let (mut w, mut h) = (*w, *h);
+        while w > 1 || h > 1 {
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+            bytes += level(w, h);
+        }
+    }
+    bytes
+}
+
 /// Uploads decoded levels into a new texture.
 pub fn upload(
     device: &wgpu::Device,
@@ -524,6 +541,30 @@ mod tests {
         let mut single = Vec::new();
         each_level(&Decoded::single(7, 5, base), |level, w, h, _| single.push((level, w, h)));
         assert_eq!(single, [(0, 7, 5)]);
+    }
+
+    #[test]
+    fn an_upload_is_charged_every_level_it_writes() {
+        // what `each_level` hands `upload`, at 8 bytes a texel, is what the charge has to equal
+        let written = |d: &Decoded| {
+            let mut bytes = 0u64;
+            each_level(d, |_, w, h, _| bytes += w as u64 * h as u64 * 8);
+            bytes
+        };
+        let px = |w: u32, h: u32| vec![[0.0; 4]; (w * h) as usize];
+        // 7x5, 3x2 and 1x1: the chain an odd size filters to, not a third again on the base
+        let mipmapped = Decoded::mipmapped(7, 5, px(7, 5));
+        assert_eq!(upload_bytes(&mipmapped), (35 + 6 + 1) * 8);
+        assert_eq!(upload_bytes(&Decoded::single(7, 5, px(7, 5))), 35 * 8);
+        // levels given, and the chain below the last of them
+        let given = Decoded { levels: vec![(8, 4, px(8, 4)), (4, 2, px(4, 2))], mipmapped: true, note: None };
+        assert_eq!(upload_bytes(&given), (32 + 8 + 2 + 1) * 8);
+        let strip = Decoded::mipmapped(1, 9, px(1, 9));
+        let one = Decoded::single(1, 1, px(1, 1));
+        for d in [&mipmapped, &given, &strip, &one] {
+            let sizes: Vec<_> = d.levels.iter().map(|(w, h, _)| (*w, *h)).collect();
+            assert_eq!(upload_bytes(d), written(d), "{sizes:?}");
+        }
     }
 }
 
